@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZenSpace Call Debug</title>
+<style>
+  body { font-family: monospace; padding: 16px; background: #111; color: #eee; font-size: 14px; }
+  h2 { color: #6ee7b7; }
+  button { margin: 6px 4px; padding: 10px 18px; border-radius: 8px; border: none; background: #6366f1; color: #fff; font-size: 14px; cursor: pointer; }
+  button:disabled { opacity: .4; }
+  #log { background: #000; padding: 12px; border-radius: 8px; white-space: pre-wrap; max-height: 70vh; overflow-y: auto; margin-top: 12px; font-size: 12px; line-height: 1.6; }
+  .ok  { color: #6ee7b7; }
+  .err { color: #f87171; }
+  .inf { color: #93c5fd; }
+  .warn { color: #fbbf24; }
+</style>
+</head>
+<body>
+<h2>📞 ZenSpace Call Debug Tool</h2>
+<p>Open this page on BOTH devices. Run each test and report what you see.</p>
+<button onclick="testTURN()">1. Test TURN servers</button>
+<button onclick="testMic()">2. Test microphone</button>
+<button onclick="testCam()">3. Test camera</button>
+<button onclick="testSupabase()">4. Test Supabase channel</button>
+<button onclick="clearLog()">Clear</button>
+<div id="log"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+const SUPABASE_URL = 'https://bqtyvvzhnkesitodaqgu.supabase.co';
+const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJxdHl2dnpobmtlc2l0b2RhcWd1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg0NjE4MDYsImV4cCI6MjA5NDAzNzgwNn0.lhIemhIriOqlqMDm1jJW-97pAlqhl0izkycK_gfBDUo';
+
+function log(msg, cls='') {
+  const el = document.getElementById('log');
+  const t = new Date().toTimeString().slice(0,8);
+  el.innerHTML += `<span class="${cls}">[${t}] ${msg}</span>\n`;
+  el.scrollTop = el.scrollHeight;
+}
+function clearLog() { document.getElementById('log').innerHTML = ''; }
+
+// ── Test 1: TURN servers ──
+async function testTURN() {
+  log('── Testing TURN servers ──', 'inf');
+  const servers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'turn:openrelay.metered.ca:80',                username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:80?transport=tcp',  username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443',               username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443?transport=tcp', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turns:openrelay.metered.ca:443',              username: 'openrelayproject', credential: 'openrelayproject' },
+  ];
+
+  const pc = new RTCPeerConnection({ iceServers: servers });
+  pc.addTransceiver('audio');
+
+  const candidates = [];
+  let resolved = false;
+
+  const result = await new Promise(resolve => {
+    const timeout = setTimeout(() => resolve({ candidates, timedOut: true }), 12000);
+    pc.onicecandidate = ({ candidate }) => {
+      if (!candidate) { clearTimeout(timeout); resolve({ candidates, timedOut: false }); return; }
+      const c = candidate.candidate;
+      log(`  candidate: ${c.split(' ')[7]} ${c.split(' ')[4]}:${c.split(' ')[5]}`, c.includes('relay') ? 'ok' : 'warn');
+      candidates.push(c);
+    };
+    pc.onicegatheringstatechange = () => log(`  gatheringState: ${pc.iceGatheringState}`, 'inf');
+    pc.createOffer().then(o => pc.setLocalDescription(o));
+  });
+
+  const hasRelay = candidates.some(c => c.includes('relay'));
+  const hasSrflx = candidates.some(c => c.includes('srflx'));
+  const hasHost  = candidates.some(c => c.includes('host'));
+
+  log(`Total candidates: ${candidates.length}`, candidates.length > 0 ? 'ok' : 'err');
+  log(`Host candidates: ${hasHost ? 'YES ✓' : 'NO'}`, hasHost ? 'ok' : 'warn');
+  log(`Server-reflexive (STUN): ${hasSrflx ? 'YES ✓' : 'NO'}`, hasSrflx ? 'ok' : 'warn');
+  log(`Relay (TURN): ${hasRelay ? 'YES ✓ — TURN WORKS' : 'NO ✗ — TURN FAILED'}`, hasRelay ? 'ok' : 'err');
+  if (!hasRelay) log('  ⚠ Without TURN relay, Android↔iOS calls will NEVER connect on mobile data', 'err');
+  if (result.timedOut) log('  ICE gathering timed out (12s)', 'warn');
+  pc.close();
+}
+
+// ── Test 2: Microphone ──
+async function testMic() {
+  log('── Testing microphone ──', 'inf');
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    log('Microphone: OK ✓', 'ok');
+    log(`Audio tracks: ${s.getAudioTracks().map(t => t.label).join(', ')}`, 'ok');
+    s.getTracks().forEach(t => t.stop());
+  } catch(e) {
+    log(`Microphone FAILED: ${e.name} — ${e.message}`, 'err');
+  }
+}
+
+// ── Test 3: Camera ──
+async function testCam() {
+  log('── Testing camera ──', 'inf');
+  const attempts = [
+    { audio: true,  video: { facingMode: 'user' } },
+    { audio: true,  video: true },
+    { audio: false, video: true },
+  ];
+  for (const c of attempts) {
+    try {
+      const s = await navigator.mediaDevices.getUserMedia(c);
+      log(`Camera OK ✓ with: ${JSON.stringify(c)}`, 'ok');
+      log(`Video tracks: ${s.getVideoTracks().map(t => t.label).join(', ')}`, 'ok');
+      s.getTracks().forEach(t => t.stop());
+      return;
+    } catch(e) {
+      log(`  failed (${JSON.stringify(c)}): ${e.name}`, 'warn');
+    }
+  }
+  log('Camera: all attempts FAILED', 'err');
+}
+
+// ── Test 4: Supabase channel ──
+async function testSupabase() {
+  log('── Testing Supabase channel ──', 'inf');
+  const client = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  const testCh = 'debug-test-' + Math.random().toString(36).slice(2,8);
+  log(`Channel name: ${testCh}`, 'inf');
+
+  const ch = client.channel(testCh, { config: { broadcast: { self: true } } });
+  ch.on('broadcast', { event: 'ping' }, ({ payload }) => {
+    log(`Received broadcast: ${JSON.stringify(payload)}`, 'ok');
+  });
+
+  const status = await new Promise(resolve => {
+    const t = setTimeout(() => resolve('TIMEOUT'), 8000);
+    ch.subscribe(s => {
+      log(`Subscribe status: ${s}`, s === 'SUBSCRIBED' ? 'ok' : s.includes('ERROR') ? 'err' : 'warn');
+      if (s === 'SUBSCRIBED' || s === 'CHANNEL_ERROR' || s === 'TIMED_OUT') {
+        clearTimeout(t); resolve(s);
+      }
+    });
+  });
+
+  if (status === 'SUBSCRIBED') {
+    log('Sending test broadcast...', 'inf');
+    await ch.send({ type: 'broadcast', event: 'ping', payload: { hello: 'world', ts: Date.now() } });
+    await new Promise(r => setTimeout(r, 1000));
+    log('Supabase channel: WORKING ✓', 'ok');
+  } else {
+    log(`Supabase channel FAILED: ${status}`, 'err');
+  }
+  ch.unsubscribe();
+}
+</script>
+</body>
+</html>
